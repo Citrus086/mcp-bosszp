@@ -34,3 +34,13 @@ out/
 .eslintcache
 .prettier.cache
 .stylelintcache
+
+# Python runtime artifacts
+__pycache__/
+*.pyc
+
+# Local runtime state
+data/
+boss_mcp.log
+boss_mcp.pid
+static/qrcode_*.png

@@ -8,9 +8,25 @@ services:
     container_name: mcp-boss-zp
     ports:
       - "8000:8000"
+    environment:
+      - BOSS_MCP_HOST=0.0.0.0
+      - BOSS_MCP_PORT=8000
+      - BOSS_STATE_PATH=/app/data/login_state.json
+      - BOSS_HEADLESS=false
+      - BOSS_USE_PERSISTENT_CONTEXT=true
+      - BOSS_USER_DATA_DIR=/app/data/chrome-profile
+      # 连接宿主机 Chrome（需先在宿主机以 --remote-debugging-port=9223 启动）
+      - BOSS_CHROME_CDP_URL=http://host.docker.internal:9223
     volumes:
       # 挂载静态文件目录，持久化二维码图片
       - ./static:/app/static
+      # 挂载状态目录，持久化登录态（cookie）
+      - ./data:/app/data
+      # 挂载源码文件，避免每次网络抖动都重新构建镜像
+      - ./boss_zhipin_fastmcp_v2.py:/app/boss_zhipin_fastmcp_v2.py
+      - ./login_verifier.py:/app/login_verifier.py
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     # 提供足够的内存给 Playwright
     deploy:

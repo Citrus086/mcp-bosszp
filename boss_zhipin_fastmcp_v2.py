@@ -7,12 +7,15 @@ Boss直聘 FastMCP 服务器
 import asyncio
 import json
 import os
+import shutil
 import time
 import base64
 import threading
+import socket
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, List, Optional, Union
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 
 import requests
 from fastmcp import FastMCP, Context
@@ -78,8 +81,11 @@ class BossZhipinState:
     def __init__(self):
         self.login_status = LoginStatus()
         self.session = None
-        self.static_dir = Path("static")
-        self.static_dir.mkdir(exist_ok=True)
+        self.static_dir = Path(os.environ.get("BOSS_STATIC_DIR", "static"))
+        self.static_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = Path(os.environ.get("BOSS_STATE_PATH", "data/login_state.json"))
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._load_login_state()
 
     def get_session(self) -> requests.Session:
         """获取或创建HTTP会话"""
@@ -97,6 +103,7 @@ class BossZhipinState:
         for key, value in kwargs.items():
             if hasattr(self.login_status, key):
                 setattr(self.login_status, key, value)
+        self._persist_login_state()
 
     def reset_login(self):
         """重置登录状态"""
@@ -104,6 +111,61 @@ class BossZhipinState:
         if self.session:
             self.session.cookies.clear()
             self.session = None
+        self._persist_login_state()
+
+    def _load_login_state(self):
+        """从磁盘恢复登录态，支持服务重启后免扫码。"""
+        if not self.state_path.exists():
+            return
+
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            saved = data.get("login_status") or {}
+            cookie = (saved.get("cookie") or "").strip()
+            is_logged_in = bool(saved.get("is_logged_in")) and bool(cookie)
+            if not is_logged_in:
+                return
+
+            self.login_status = LoginStatus(
+                is_logged_in=True,
+                cookie=cookie,
+                bst=saved.get("bst"),
+                qr_id=saved.get("qr_id"),
+                login_step="logged_in",
+                image_url=saved.get("image_url"),
+                error_message=None,
+            )
+            self._restore_session_cookies(cookie)
+            print(f"[状态恢复] 已从 {self.state_path} 恢复登录态")
+        except Exception as e:
+            print(f"[状态恢复] 读取登录态失败: {e}")
+
+    def _restore_session_cookies(self, cookie_str: str):
+        """将保存的 cookie 恢复到 requests session。"""
+        session = self.get_session()
+        for cookie_pair in cookie_str.split('; '):
+            if '=' in cookie_pair:
+                name, value = cookie_pair.split('=', 1)
+                session.cookies.set(name.strip(), value.strip())
+
+    def _persist_login_state(self):
+        """将登录态写入磁盘；未登录时清理状态文件。"""
+        try:
+            if self.login_status.is_logged_in and self.login_status.cookie:
+                payload = {
+                    "updated_at": int(time.time()),
+                    "login_status": asdict(self.login_status),
+                }
+                self.state_path.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.chmod(self.state_path, 0o600)
+            else:
+                if self.state_path.exists():
+                    self.state_path.unlink()
+        except Exception as e:
+            print(f"[状态持久化] 写入登录态失败: {e}")
 
 
 # 全局状态实例
@@ -303,7 +365,7 @@ class BossZhipinAPI:
 
     @staticmethod
     async def complete_security_check(initial_cookie: str) -> str:
-        """使用无头浏览器完成安全验证，获取最终 Cookie
+        """使用浏览器完成安全验证，获取最终 Cookie
 
         Args:
             initial_cookie: 从 dispatcher 接口获取的初始 Cookie
@@ -311,6 +373,12 @@ class BossZhipinAPI:
         Returns:
             包含 __zp_stoken__ 的最终 Cookie 字符串
         """
+        def _env_bool(name: str, default: bool) -> bool:
+            raw = os.environ.get(name, "").strip().lower()
+            if not raw:
+                return default
+            return raw in {"1", "true", "yes", "on"}
+
         # 固定的 security-check URL 参数
         security_check_url = (
             "https://www.zhipin.com/web/common/security-check.html?"
@@ -320,13 +388,95 @@ class BossZhipinAPI:
             "&callbackUrl=https%3A%2F%2Fwww.zhipin.com%2Fweb%2Fgeek%2Fjobs"
         )
 
-        print(f"[安全验证] 开始使用无头浏览器完成安全验证")
+        print(f"[安全验证] 开始浏览器安全验证")
 
         try:
             async with async_playwright() as p:
-                # 启动无头浏览器
-                browser = await p.chromium.launch(headless=True)
-                context = await browser.new_context()
+                # 默认使用有头 + 持久化用户目录，尽量保持稳定浏览器指纹。
+                headless = _env_bool("BOSS_HEADLESS", False)
+                use_persistent_context = _env_bool("BOSS_USE_PERSISTENT_CONTEXT", True)
+                user_data_dir = os.environ.get("BOSS_USER_DATA_DIR", "data/chrome-profile").strip() or "data/chrome-profile"
+
+                # 优先使用真实 Chrome，可通过 BOSS_CHROME_EXECUTABLE 显式指定。
+                chrome_exec = os.environ.get("BOSS_CHROME_EXECUTABLE", "").strip()
+                if not chrome_exec:
+                    candidates = [
+                        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                        shutil.which("google-chrome-stable") or "",
+                        shutil.which("google-chrome") or "",
+                        shutil.which("chromium") or "",
+                        shutil.which("chromium-browser") or "",
+                    ]
+                    for candidate in candidates:
+                        if candidate and os.path.exists(candidate):
+                            chrome_exec = candidate
+                            break
+
+                launch_kwargs = {"headless": headless}
+                if chrome_exec:
+                    launch_kwargs["executable_path"] = chrome_exec
+                    print(f"[安全验证] 使用浏览器可执行文件: {chrome_exec}")
+
+                context = None
+                browser = None
+                owns_context = False
+                owns_browser = False
+                owns_page = False
+                connected_over_cdp = False
+
+                cdp_url = os.environ.get("BOSS_CHROME_CDP_URL", "").strip()
+                if cdp_url:
+                    cdp_candidates = [cdp_url]
+                    try:
+                        parsed = urlparse(cdp_url)
+                        if parsed.hostname == "host.docker.internal":
+                            host_ip = socket.gethostbyname("host.docker.internal")
+                            if host_ip:
+                                ip_netloc = parsed.netloc.replace("host.docker.internal", host_ip)
+                                ip_url = urlunparse(parsed._replace(netloc=ip_netloc))
+                                if ip_url not in cdp_candidates:
+                                    cdp_candidates.append(ip_url)
+                    except Exception as e:
+                        print(f"[安全验证] ⚠️ 解析 CDP 地址失败，将仅使用原始地址: {e}")
+
+                    cdp_error = None
+                    for cdp_candidate in cdp_candidates:
+                        try:
+                            print(f"[安全验证] 使用 CDP 连接本机 Chrome: {cdp_candidate}")
+                            browser = await p.chromium.connect_over_cdp(cdp_candidate)
+                            connected_over_cdp = True
+                            break
+                        except Exception as e:
+                            cdp_error = e
+                            print(f"[安全验证] ⚠️ CDP 连接失败: {e}")
+
+                    if connected_over_cdp and browser:
+                        if browser.contexts:
+                            context = browser.contexts[0]
+                        else:
+                            context = await browser.new_context()
+                            owns_context = True
+                    elif cdp_error:
+                        print(f"[安全验证] ⚠️ CDP 不可用，回退本地浏览器启动模式: {cdp_error}")
+
+                if context is None and use_persistent_context:
+                    os.makedirs(user_data_dir, exist_ok=True)
+                    print(f"[安全验证] 使用持久化用户目录: {os.path.abspath(user_data_dir)}")
+                    try:
+                        context = await p.chromium.launch_persistent_context(
+                            user_data_dir=user_data_dir,
+                            **launch_kwargs
+                        )
+                        owns_context = True
+                    except Exception as e:
+                        print(f"[安全验证] ⚠️ 持久化上下文启动失败，回退普通上下文: {e}")
+
+                if context is None:
+                    browser = await p.chromium.launch(**launch_kwargs)
+                    owns_browser = True
+                    context = await browser.new_context()
+                    owns_context = True
 
                 # 解析并设置初始 Cookie
                 cookies = []
@@ -345,6 +495,7 @@ class BossZhipinAPI:
 
                 # 访问 security-check 页面
                 page = await context.new_page()
+                owns_page = True
                 print(f"[安全验证] 正在访问 security-check 页面...")
                 await page.goto(security_check_url, wait_until='domcontentloaded')
 
@@ -360,36 +511,48 @@ class BossZhipinAPI:
                 print(f"[安全验证] 额外等待 3 秒，确保 Cookie 完全设置...")
                 await asyncio.sleep(3)
 
-                # 方法1：通过 JS 直接从页面读取 Cookie
-                print(f"[安全验证] 通过 JavaScript 读取页面 Cookie...")
-                js_cookies = await page.evaluate("() => document.cookie")
-                print(f"[安全验证] JS 获取的 Cookie: {js_cookies[:200]}...")
+                # 方法1：通过 JS 尝试读取 Cookie（部分页面会因安全策略拒绝访问）
+                js_cookies = ""
+                try:
+                    print(f"[安全验证] 通过 JavaScript 读取页面 Cookie...")
+                    js_cookies = await page.evaluate("() => document.cookie")
+                    print(f"[安全验证] JS 获取的 Cookie: {js_cookies[:200]}...")
+                except Exception as e:
+                    print(f"[安全验证] ⚠️ JS 读取 Cookie 失败，改用浏览器上下文 Cookie: {e}")
 
-                # 方法2：通过 Playwright API 获取 Cookie
+                # 方法2：通过 Playwright API 获取 Cookie（包含 HttpOnly）
                 print(f"[安全验证] 通过 Playwright API 获取 Cookie...")
-                final_cookies = await context.cookies()
-                playwright_cookie_str = '; '.join([f"{c['name']}={c['value']}" for c in final_cookies])
-                print(f"[安全验证] Playwright API 获取的 Cookie: {playwright_cookie_str[:200]}...")
+                final_cookies = await context.cookies(["https://www.zhipin.com"])
+                final_cookie_str = '; '.join([f"{c['name']}={c['value']}" for c in final_cookies])
+                print(f"[安全验证] Playwright API 获取的 Cookie: {final_cookie_str[:200]}...")
 
-                # 使用 JS 读取的 Cookie（这是浏览器中真实的 Cookie）
-                final_cookie_str = js_cookies
+                # 如果 Playwright 没拿到，再回退使用 JS 结果
+                if not final_cookie_str and js_cookies:
+                    final_cookie_str = js_cookies
 
                 # 检查是否有 __zp_stoken__
-                has_stoken = '__zp_stoken__' in js_cookies
-                if has_stoken:
-                    # 从 Cookie 字符串中提取 __zp_stoken__ 的值
-                    for cookie_pair in js_cookies.split('; '):
-                        if cookie_pair.startswith('__zp_stoken__='):
-                            stoken_value = cookie_pair.split('=', 1)[1]
-                            print(f"[安全验证] ✅ 成功获取 __zp_stoken__: {stoken_value[:20]}...")
-                            break
+                stoken_value = ""
+                for cookie_pair in final_cookie_str.split('; '):
+                    if cookie_pair.startswith('__zp_stoken__='):
+                        stoken_value = cookie_pair.split('=', 1)[1]
+                        break
+
+                if stoken_value:
+                    print(f"[安全验证] ✅ 成功获取 __zp_stoken__: {stoken_value[:20]}...")
                 else:
                     print(f"[安全验证] ⚠️ 未找到 __zp_stoken__")
 
                 print(f"[安全验证] ✅ 安全验证完成")
 
-                # 关闭浏览器
-                await browser.close()
+                # 清理资源：CDP模式只断开连接，不关闭用户已有浏览器
+                if owns_page:
+                    await page.close()
+                if owns_context:
+                    await context.close()
+                if browser:
+                    await browser.close()
+                elif connected_over_cdp:
+                    print(f"[安全验证] 已断开 CDP 连接")
 
                 return final_cookie_str
 
@@ -658,10 +821,7 @@ class BossZhipinAPI:
 
 # 创建FastMCP服务器实例
 mcp = FastMCP(
-    name="Boss直聘 MCP Server",
-    host="127.0.0.1",
-    port=8000,
-    log_level="info"
+    name="Boss直聘 MCP Server"
 )
 
 
@@ -1261,9 +1421,12 @@ async def send_greeting_tool(
 
 # 主程序入口
 if __name__ == "__main__":
+    host = os.environ.get("BOSS_MCP_HOST", "127.0.0.1")
+    port = int(os.environ.get("BOSS_MCP_PORT", "8000"))
+
     print("启动 Boss 直聘 MCP Server...")
-    print("访问 http://127.0.0.1:8000/mcp 连接到MCP服务器")
-    print("访问 http://127.0.0.1:8000/static/ 查看静态文件")
+    print(f"访问 http://{host}:{port}/mcp 连接到MCP服务器")
+    print(f"访问 http://{host}:{port}/static/ 查看静态文件")
 
     # 运行FastMCP服务器
-    mcp.run(transport="streamable-http")
+    mcp.run(transport="streamable-http", host=host, port=port)
